@@ -279,7 +279,7 @@ class HomeScreen(Screen):
     """Screen 1: the package list."""
 
     BINDINGS = [
-        Binding("p", "pin", "pin"), Binding("J", "move(1)", "move", key_display="J/K"),
+        Binding("l", "open", show=False), Binding("p", "pin", "pin"), Binding("J", "move(1)", "move", key_display="J/K"),
         Binding("K", "move(-1)", show=False), Binding("x", "hide", "hide"), Binding("slash", "filter", "filter", key_display="/"),
         Binding("o", "browser", "browser"), Binding("a", "all_seen", "all seen"), Binding("r", "refresh", "refresh"),
         Binding("q", "app.quit", "quit"), Binding("escape", "clear", show=False),
@@ -396,7 +396,7 @@ class HomeScreen(Screen):
 class PackageScreen(Screen):
     """Screen 2: pull requests and issues of one package."""
 
-    BINDINGS = [Binding("o", "browser", "browser"), Binding("escape,q", "back", "back")]
+    BINDINGS = [Binding("o", "browser", "browser"), Binding("h,escape,q", "back", "back")]
 
     def __init__(self, repo_name):
         super().__init__()

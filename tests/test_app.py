@@ -122,7 +122,7 @@ def test_screen_flow_and_markers_stay_until_leaving():
             await pilot.press("J")  # move pinned down
             assert app.cfg["pinned"] == ["demo-org/widgets", "demo-user/quiet", "demo-user/notes"]
             assert t.key() == "demo-user/notes"  # cursor follows the package
-            await pilot.press("enter")
+            await pilot.press("l")
             assert isinstance(app.screen, A.PackageScreen)
             before = app.seen["demo-user/notes"]
             t2 = app.screen.query_one(A.Table)
@@ -130,7 +130,7 @@ def test_screen_flow_and_markers_stay_until_leaving():
             assert marks == ["●", " ", "●"]  # new: PR 3 h, issue 9 h; not PR 50 h
             await pilot.press("j", "j")
             assert t2.key() == "is:10"
-            await pilot.press("escape")
+            await pilot.press("h")
             assert app.screen is home
             assert app.seen["demo-user/notes"] == before  # newest item time, GitHub's clock
             assert "+" not in home.query_one(A.Table).get_row("demo-user/notes")[1].plain
