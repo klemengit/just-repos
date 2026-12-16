@@ -1,0 +1,141 @@
+import asyncio
+
+import pytest
+
+from just_repos import app as A
+
+
+def repo(name, pushed="2026-01-01T00:00:00Z", prs=(), issues=()):
+    def part(rows):
+        return {"total": len(rows), "items": [
+            {"number": n, "title": "t", "url": "https://github.com/x", "updated": u, "author": "a"} for n, u in rows]}
+    return {"name": name, "url": "https://github.com/" + name, "pushed": pushed, "prs": part(prs), "issues": part(issues)}
+
+
+@pytest.fixture
+def xdg(tmp_path, monkeypatch):
+    for v, d in (("XDG_CONFIG_HOME", "c"), ("XDG_STATE_HOME", "s"), ("XDG_CACHE_HOME", "k")):
+        monkeypatch.setenv(v, str(tmp_path / d))
+    return tmp_path
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_new_rule():
+    item = {"updated": "2026-02-01T00:00:00Z"}
+    assert A.is_new(item, "2026-01-01T00:00:00Z")
+    assert not A.is_new(item, "2026-02-01T00:00:00Z")
+    assert A.is_new(item, None)  # repo without a stored time: everything is new
+
+
+def test_first_run_marks_everything_seen_then_new_items_show(xdg, monkeypatch):
+    monkeypatch.setattr(A, "fetch_owner", lambda login: [])
+    async def go():
+        app = A.JustRepos()
+        old = repo("o/r", prs=[(1, "2026-02-01T00:00:00Z")])
+        async with app.run_test():
+            app.got_data({"o": [old]})
+            assert app.seen["o/r"] == "2026-02-01T00:00:00Z"
+            newer = repo("o/r", prs=[(1, "2026-02-01T00:00:00Z"), (2, "2026-03-01T00:00:00Z")])
+            app.got_data({"o": [newer]})
+            assert A.is_new(newer["prs"]["items"][1], app.seen["o/r"])
+            assert not A.is_new(newer["prs"]["items"][0], app.seen["o/r"])
+    run(go())
+
+
+def test_pin_ordering():
+    cfg = {"owners": [], "pinned": ["a/two", "a/one", "a/idle"], "hidden": ["a/gone"]}
+    repos = [repo("a/one", prs=[(1, "2026-01-01T00:00:00Z")]), repo("a/two"), repo("a/idle"), repo("a/gone", pushed="2027-01-01T00:00:00Z"),
+             repo("b/old", pushed="2026-01-01T00:00:00Z", issues=[(1, "2026-01-02T00:00:00Z")]),
+             repo("b/new", pushed="2026-05-01T00:00:00Z", issues=[(1, "2026-05-01T00:00:00Z")]),
+             repo("b/empty", pushed="2026-09-01T00:00:00Z")]
+    pinned, others = A.group(repos, cfg)
+    assert [r["name"] for r in pinned] == ["a/two", "a/one", "a/idle"]  # config order, even with zero items
+    assert [r["name"] for r in others] == ["b/new", "b/old"]  # by last activity, empty and hidden left out
+    assert [r["name"] for r in A.group(repos, cfg, "EMPTY")[1]] == ["b/empty"]
+
+
+def test_malformed_config_is_kept(xdg, monkeypatch):
+    cfg = xdg / "c" / "just-repos" / "config.toml"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text("owners = [oops\n")
+    monkeypatch.setattr(A, "fetch_owner", lambda login: [])
+
+    async def go():
+        app = A.JustRepos()
+        async with app.run_test() as pilot:
+            app.data = {"klemengit": [repo("klemengit/a")]}
+            app.screen.build()
+            await pilot.press("p", "x", "r")
+            assert app.cfg_error and "config.toml" in app.cfg_error
+            assert app.errors
+    run(go())
+    assert cfg.read_text() == "owners = [oops\n"
+    with pytest.raises(A.ConfigError):
+        A.load_config(cfg)
+
+
+def test_config_written_and_created(xdg):
+    p = xdg / "c" / "just-repos" / "config.toml"
+    assert A.load_config(p)["pinned"][0] == "ladisk/pyidi" and p.exists()
+    cfg = A.load_config(p)
+    cfg["hidden"].append('we"ird/x')
+    A.save_config(p, cfg)
+    assert A.load_config(p)["hidden"] == ['we"ird/x']
+
+
+def test_markup_and_control_characters_in_title(xdg):
+    async def go():
+        app = A.JustRepos(demo=True)
+        async with app.run_test() as pilot:
+            await pilot.press("j", "enter")
+            t = app.screen.query_one(A.Table)
+            cells = [t.get_row(k.key)[2] for k in t.ordered_rows if str(k.key.value) == "pr:11"]
+            assert cells[0].plain == "[bold red]Markup[/] in a title" and not cells[0].spans
+            author = t.get_row("pr:11")[3]
+            assert author.plain == "[x]bob [31m" and "\x1b" not in author.plain
+    run(go())
+    assert A.clean("a\x1b[31m\nb") == "a [31m b"
+    assert not (xdg / "c").exists() and not (xdg / "s").exists() and not (xdg / "k").exists()
+
+
+def test_only_github_urls_open(monkeypatch):
+    calls = []
+    monkeypatch.setattr(A.subprocess, "Popen", lambda *a, **k: calls.append(a))
+    for bad in ("https://github.com.evil.example/x", "http://github.com/x", "file:///etc/passwd"):
+        assert not A.open_url(bad)
+    assert not calls
+    assert A.open_url("https://github.com/o/r") and len(calls) == 1
+
+
+def test_screen_flow_and_markers_stay_until_leaving():
+    async def go():
+        app = A.JustRepos(demo=True)
+        async with app.run_test() as pilot:
+            home = app.screen
+            t = home.query_one(A.Table)
+            assert t.key() == "demo-org/widgets"  # first pinned
+            await pilot.press("j")
+            assert t.key() == "demo-user/notes"
+            await pilot.press("J")  # move pinned down
+            assert app.cfg["pinned"] == ["demo-org/widgets", "demo-user/quiet", "demo-user/notes"]
+            assert t.key() == "demo-user/notes"  # cursor follows the package
+            await pilot.press("enter")
+            assert isinstance(app.screen, A.PackageScreen)
+            before = app.seen["demo-user/notes"]
+            t2 = app.screen.query_one(A.Table)
+            marks = [t2.get_row(k.key)[0].plain for k in t2.ordered_rows if not k.key.value.startswith("hdr:")]
+            assert marks == ["●", " ", "●"]  # new: PR 3 h, issue 9 h; not PR 50 h
+            await pilot.press("j", "j")
+            assert t2.key() == "is:10"
+            await pilot.press("escape")
+            assert app.screen is home
+            assert app.seen["demo-user/notes"] == before  # newest item time, GitHub's clock
+            assert "+" not in home.query_one(A.Table).get_row("demo-user/notes")[1].plain
+            await pilot.press("slash", "w", "i", "d")
+            assert t.row_count == 2  # PINNED heading + widgets
+            await pilot.press("escape")
+            assert home.needle == ""
+    run(go())

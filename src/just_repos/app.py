@@ -1,0 +1,602 @@
+"""Terminal list of open pull requests and issues across GitHub owners.
+
+Data: the GitHub GraphQL API through `gh`, cached in ~/.cache/just-repos. Config:
+~/.config/just-repos/config.toml. Seen times: ~/.local/state/just-repos/seen.json.
+All three honour XDG_CONFIG_HOME, XDG_STATE_HOME and XDG_CACHE_HOME.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import tomllib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, UTC
+from pathlib import Path
+
+from rich.text import Text
+from textual.app import App
+from textual.binding import Binding
+from textual.screen import Screen
+from textual.widgets import DataTable, Footer, Input, Static
+
+DEFAULT_CONFIG = {
+    "owners": ["klemengit", "sdypy", "ladisk"],
+    "pinned": ["ladisk/pyidi", "klemengit/just-os", "klemengit/perchd", "ladisk/just-doc",
+               "ladisk/pyEMA", "ladisk/LDAQ", "sdypy/sdypy"],
+    "hidden": [],
+}
+ITEMS = "(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) " \
+        "{ totalCount nodes { number title url updatedAt author { login } } }"
+QUERY = ("query($login: String!, $n: Int!, $after: String) { repositoryOwner(login: $login) { "
+         "repositories(first: $n, after: $after, isArchived: false, ownerAffiliations: OWNER, "
+         "orderBy: {field: PUSHED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } "
+         "nodes { nameWithOwner url pushedAt pullRequests" + ITEMS + " issues" + ITEMS + " } } } }")
+CONTROL = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
+
+
+# ---- files ---------------------------------------------------------------------------------
+
+def xdg(var, default):
+    """Return the app folder under an XDG base folder (or its default under $HOME)."""
+    return Path(os.environ.get(var) or Path.home() / default) / "just-repos"
+
+
+def atomic_write(path, text):
+    """Write `text` to `path` through a temporary file, so a crash never leaves half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+class ConfigError(Exception):
+    """The config file exists but cannot be read."""
+
+
+def load_config(path):
+    """Read the config; create it with defaults if missing; raise ConfigError if malformed."""
+    if not path.exists():
+        save_config(path, DEFAULT_CONFIG)
+        return json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        raw = tomllib.loads(path.read_text())
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
+        raise ConfigError(f"{path}: {e}") from None
+    cfg = {k: raw.get(k, v if k == "owners" else []) for k, v in DEFAULT_CONFIG.items()}
+    for k, v in cfg.items():
+        if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
+            raise ConfigError(f"{path}: '{k}' must be a list of strings")
+    return cfg
+
+
+def save_config(path, cfg):
+    """Write the config as TOML (comments in a hand-edited file are not kept)."""
+    lines = []
+    for k in ("owners", "pinned", "hidden"):
+        lines.append(f"{k} = [" + "".join(f"\n  {json.dumps(s)}," for s in cfg[k]) + ("\n]" if cfg[k] else "]"))
+    atomic_write(path, "\n".join(lines) + "\n")
+
+
+def read_json(path, default):
+    """Read a JSON file; return `default` if it is missing or broken."""
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+# ---- data ----------------------------------------------------------------------------------
+
+class FetchError(Exception):
+    """gh failed or GitHub answered with an error."""
+
+
+def gh_page(login, n, after):
+    """Run one GraphQL request through gh and return the `repositories` object."""
+    cmd = ["gh", "api", "graphql", "-f", f"query={QUERY}", "-f", f"login={login}", "-F", f"n={n}"]
+    if after:
+        cmd += ["-f", f"after={after}"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
+        out = json.loads(p.stdout) if p.stdout.strip() else {}
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        raise FetchError(f"{login}: {type(e).__name__}") from None
+    owner = (out.get("data") or {}).get("repositoryOwner")
+    if not owner:
+        msg = ((p.stderr.strip().splitlines() or [""])[0] or json.dumps(out.get("errors", "no such owner")))[:120]
+        raise FetchError(f"{login}: {clean(msg)}")
+    return owner["repositories"]
+
+
+def fetch_owner(login):
+    """Return all non-archived repos owned by `login`; retry with smaller pages on failure."""
+    for n in (30, 10):
+        try:
+            repos, after = [], None
+            while True:
+                page = gh_page(login, n, after)
+                repos += [normal(r) for r in page["nodes"] if r["nameWithOwner"].lower().startswith(login.lower() + "/")]
+                if not page["pageInfo"]["hasNextPage"]:
+                    return repos
+                after = page["pageInfo"]["endCursor"]
+        except FetchError:
+            if n == 10:
+                raise
+
+
+def normal(r):
+    """Flatten one GraphQL repository node into the shape the app uses."""
+    def part(c):
+        return {"total": c["totalCount"], "items": [
+            {"number": i["number"], "title": i["title"], "url": i["url"], "updated": i["updatedAt"],
+             "author": (i["author"] or {}).get("login", "ghost")} for i in c["nodes"]]}
+    return {"name": r["nameWithOwner"], "url": r["url"], "pushed": r["pushedAt"],
+            "prs": part(r["pullRequests"]), "issues": part(r["issues"])}
+
+
+def all_items(repo):
+    """Return the pull requests and issues of a repo as one list."""
+    return repo["prs"]["items"] + repo["issues"]["items"]
+
+
+def newest(repo):
+    """Newest GitHub time among the open items (the push time if there are none)."""
+    return max([i["updated"] for i in all_items(repo)] or [repo["pushed"]])
+
+
+def activity(repo):
+    """Last activity: the newer of the push time and the newest item update."""
+    return max(repo["pushed"], newest(repo))
+
+
+def is_new(item, seen):
+    """An item is new when it was updated after the repo's seen time (no seen time: all new)."""
+    return seen is None or item["updated"] > seen
+
+
+def group(repos, cfg, query=""):
+    """Split repos into (pinned in config order, others by last activity). Hidden are dropped.
+
+    Others without open items are left out, unless a filter is active.
+    """
+    q = query.lower()
+    ok = [r for r in repos if r["name"] not in cfg["hidden"] and q in r["name"].lower()]
+    by = {r["name"]: r for r in ok}
+    pinned = [by[n] for n in cfg["pinned"] if n in by]
+    others = [r for r in ok if r["name"] not in cfg["pinned"] and (q or r["prs"]["total"] or r["issues"]["total"])]
+    return pinned, sorted(others, key=activity, reverse=True)
+
+
+def clean(s):
+    """Replace control characters of untrusted text by spaces."""
+    return CONTROL.sub(" ", str(s))
+
+
+def age(iso, now=None):
+    """Format the time since `iso` as '5 m', '3 h' or '12 d'."""
+    s = ((now or datetime.now(UTC)) - datetime.fromisoformat(iso)).total_seconds()
+    return f"{max(int(s // 60), 0)} m" if s < 3600 else f"{int(s // 3600)} h" if s < 172800 else f"{int(s // 86400)} d"
+
+
+def open_url(url):
+    """Open a GitHub URL in the browser, detached. Returns False for any other URL."""
+    if not url.startswith("https://github.com/"):
+        return False
+    subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+    return True
+
+
+def demo_data():
+    """Invented repos and seen times for --demo."""
+    now = datetime.now(UTC)
+    ago = lambda h: (now - timedelta(hours=h)).isoformat()
+
+    def repo(name, pushed, prs, issues):
+        def part(kind, rows):
+            return {"total": len(rows), "items": [
+                {"number": 10 + n, "title": t, "url": f"https://github.com/{name}/{kind}/{10 + n}",
+                 "updated": ago(h), "author": a} for n, (t, a, h) in enumerate(rows)]}
+        return {"name": name, "url": f"https://github.com/{name}", "pushed": ago(pushed),
+                "prs": part("pull", prs), "issues": part("issues", issues)}
+    data = {"demo-user": [
+        repo("demo-user/notes", 3, [("Add search", "ana", 3), ("[bold red]Markup[/] in a title", "[x]bob\x1b[31m", 50)],
+             [("Crash on empty file", "carl", 9)]),
+        repo("demo-user/quiet", 400, [], []),
+        repo("demo-user/old-tool", 900, [], [("Support Python 3.14", "dee", 700)])],
+        "demo-org": [
+        repo("demo-org/widgets", 30, [("Fix layout", "eve", 30)], [("Dark theme", "fay", 100), ("Typo in docs", "gus", 20)]),
+        repo("demo-org/engine", 70, [("Speed up parser", "hal", 70), ("Drop old API", "ian", 200)], [])]}
+    seen = {"demo-user/notes": ago(20), "demo-org/widgets": ago(60), "demo-org/engine": ago(300)}
+    return data, seen
+
+
+# ---- widgets -------------------------------------------------------------------------------
+
+class Table(DataTable):
+    """Row table with heading rows (key 'hdr:...') that the cursor skips."""
+
+    BINDINGS = [Binding("j", "cursor_down", show=False), Binding("k", "cursor_up", show=False),
+                Binding("enter", "select_cursor", "open")]
+
+    def on_mount(self):
+        self.cursor_type = "row"
+
+    def key(self):
+        """Key of the row under the cursor, or None."""
+        return self.ordered_rows[self.cursor_row].key.value if self.row_count else None
+
+    def step(self, d):
+        """Move the cursor `d` rows, skipping headings."""
+        i = self.cursor_row + d
+        while 0 <= i < self.row_count and self.ordered_rows[i].key.value.startswith("hdr:"):
+            i += d
+        if 0 <= i < self.row_count:
+            self.move_cursor(row=i)
+
+    def action_cursor_down(self):
+        self.step(1)
+
+    def action_cursor_up(self):
+        self.step(-1)
+
+    def fill(self, columns, rows):
+        """Rebuild from `columns` [(label, width)] and `rows` [(key, cells)]; keep the cursor on its row."""
+        keep, old = self.key(), self.cursor_row
+        self.clear(columns=True)
+        for label, width in columns:
+            self.add_column(label, width=width)
+        for key, cells in rows:
+            self.add_row(*cells, key=key)
+        real = [i for i, (k, _) in enumerate(rows) if not k.startswith("hdr:")]
+        at = next((i for i, (k, _) in enumerate(rows) if k == keep), None)
+        if at is None and real:
+            at = min(real, key=lambda i: abs(i - old))
+        if at is not None:
+            self.move_cursor(row=at)
+
+
+def heading(text, n, at=0):
+    """A section heading row of n cells, with the text in cell `at`."""
+    cells = [Text("")] * n
+    cells[at] = Text(text, style="bold")
+    return ("hdr:" + text, cells)
+
+
+def count(total, new, accent):
+    """Cell text '12 +3' where '+3' is the number of new items."""
+    t = Text(str(total))
+    if new:
+        t.append(f" +{new}", style=f"bold {accent}")
+    return t
+
+
+# ---- screens -------------------------------------------------------------------------------
+
+class HomeScreen(Screen):
+    """Screen 1: the package list."""
+
+    BINDINGS = [
+        Binding("p", "pin", "pin"), Binding("J", "move(1)", "move", key_display="J/K"),
+        Binding("K", "move(-1)", show=False), Binding("x", "hide", "hide"), Binding("slash", "filter", "filter", key_display="/"),
+        Binding("o", "browser", "browser"), Binding("a", "all_seen", "all seen"), Binding("r", "refresh", "refresh"),
+        Binding("q", "app.quit", "quit"), Binding("escape", "clear", show=False),
+    ]
+    needle = ""
+
+    def compose(self):
+        yield Static(id="status")
+        yield Input(placeholder="filter by name", id="filter")
+        yield Table()
+        yield Footer()
+
+    def on_mount(self):
+        self.query_one(Input).display = False
+        self.query_one(Table).focus()
+        self.build()
+
+    def on_screen_resume(self):
+        self.build()
+
+    def on_resize(self):
+        self.build()
+
+    def build(self):
+        """Redraw status line and table from the app state."""
+        app = self.app
+        status = Text("just-repos  ", style="bold")
+        status.append(app.status)
+        if app.errors:
+            status.append("  " + "; ".join(app.errors), style="bold red")
+        self.query_one("#status", Static).update(status)
+        pinned, others = group(app.repos(), app.cfg, self.needle)
+        acc, w = app.current_theme.accent, max(app.size.width, 40)
+        rows = []
+        for title, repos in (("PINNED", pinned), ("OTHERS", others)):
+            if not repos:
+                continue
+            rows.append(heading(title, 4))
+            for r in repos:
+                seen = app.seen.get(r["name"])
+                owner, name = r["name"].split("/", 1)
+                cells = [Text.assemble((owner + "/", "dim"), name)]
+                for part in ("prs", "issues"):
+                    cells.append(count(r[part]["total"], sum(is_new(i, seen) for i in r[part]["items"]), acc))
+                cells.append(Text(age(activity(r))))
+                rows.append((r["name"], cells))
+        cols = [("package", min(max(w - 36, 20), 60)), ("PRs", 8), ("issues", 8), ("last", 8)]
+        self.query_one(Table).fill(cols, rows)
+
+    def current(self):
+        """The repo under the cursor, or None."""
+        key = self.query_one(Table).key()
+        return next((r for r in self.app.repos() if r["name"] == key), None)
+
+    def on_data_table_row_selected(self):
+        self.action_open()
+
+    def action_open(self):
+        if r := self.current():
+            self.app.push_screen(PackageScreen(r["name"]))
+
+    def action_pin(self):
+        if r := self.current():
+            n = r["name"]
+            self.app.edit_config(lambda c: c["pinned"].remove(n) if n in c["pinned"] else c["pinned"].append(n))
+            self.build()
+
+    def action_move(self, d):
+        if (r := self.current()) and r["name"] in self.app.cfg["pinned"]:
+            def move(c):
+                p, i = c["pinned"], c["pinned"].index(r["name"])
+                if 0 <= i + d < len(p):
+                    p[i], p[i + d] = p[i + d], p[i]
+            self.app.edit_config(move)
+            self.build()
+
+    def action_hide(self):
+        if r := self.current():
+            n = r["name"]
+            self.app.edit_config(lambda c: (c["pinned"].remove(n) if n in c["pinned"] else None, c["hidden"].append(n)))
+            self.build()
+
+    def action_filter(self):
+        box = self.query_one(Input)
+        box.display = True
+        box.focus()
+
+    def on_input_changed(self, e):
+        self.needle = e.value
+        self.build()
+
+    def on_input_submitted(self):
+        self.query_one(Table).focus()
+
+    def action_clear(self):
+        box = self.query_one(Input)
+        box.value, box.display, self.needle = "", False, ""
+        self.query_one(Table).focus()
+        self.build()
+
+    def action_browser(self):
+        if r := self.current():
+            self.app.browse(r["url"])
+
+    def action_all_seen(self):
+        for r in self.app.repos():
+            self.app.set_seen(r["name"], newest(r))
+        self.build()
+
+    def action_refresh(self):
+        self.app.refresh_data()
+
+
+class PackageScreen(Screen):
+    """Screen 2: pull requests and issues of one package."""
+
+    BINDINGS = [Binding("o", "browser", "browser"), Binding("escape,q", "back", "back")]
+
+    def __init__(self, repo_name):
+        super().__init__()
+        self.repo_name = repo_name
+        self.baseline = None
+        self.items = {}
+
+    def compose(self):
+        yield Static(id="head")
+        yield Table()
+        yield Footer()
+
+    def on_mount(self):
+        self.query_one(Table).focus()
+        self.baseline = self.app.seen.get(self.repo_name)  # markers stay until we leave
+        self.refresh_view()
+        self.mark_seen()
+
+    def on_resize(self):
+        self.refresh_view()
+
+    def repo(self):
+        """Current data of this repo (it can change in a background refresh)."""
+        return next((r for r in self.app.repos() if r["name"] == self.repo_name), None)
+
+    def mark_seen(self):
+        """Store the newest item time shown so far as seen."""
+        if r := self.repo():
+            self.app.set_seen(self.repo_name, newest(r))
+
+    def refresh_view(self):
+        """Redraw the rows; items that arrive in a refresh show up as new."""
+        r = self.repo()
+        if not r:
+            return
+        owner, name = r["name"].split("/", 1)
+        self.query_one("#head", Static).update(Text.assemble((owner + "/", "dim"), (name, "bold")))
+        acc, w = self.app.current_theme.accent, max(self.app.size.width, 40)
+        rows, self.items = [], {}
+        for title, part, kind in (("PULL REQUESTS", "prs", "pr"), ("ISSUES", "issues", "is")):
+            rows.append(heading(f"{title} ({r[part]['total']})", 5, at=2))
+            for i in r[part]["items"]:
+                key = f"{kind}:{i['number']}"
+                self.items[key] = i
+                mark = Text("●", style=f"bold {acc}") if is_new(i, self.baseline) else Text(" ")
+                rows.append((key, [mark, Text(f"#{i['number']}"), Text(clean(i["title"]), no_wrap=True, overflow="ellipsis"),
+                                   Text(clean(i["author"]), style="dim"), Text(age(i["updated"]))]))
+        cols = [("", 1), ("#", 6), ("title", max(w - 46, 20)), ("author", 16), ("age", 6)]
+        self.query_one(Table).fill(cols, rows)
+
+    def on_data_table_row_selected(self):
+        self.action_browser()
+
+    def action_browser(self):
+        if i := self.items.get(self.query_one(Table).key()):
+            self.app.browse(i["url"])
+
+    def action_back(self):
+        self.mark_seen()
+        self.app.pop_screen()
+
+
+# ---- app -----------------------------------------------------------------------------------
+
+class JustRepos(App):
+    """The application: holds config, data and seen times; fetches in a worker."""
+
+    TITLE = "just-repos"
+    CSS = "#status { padding: 0 1; } #filter { margin: 0 1; }"
+
+    def __init__(self, demo=False):
+        super().__init__()
+        self.demo = demo
+        self.cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        self.cfg_error = None
+        self.data, self.seen, self.owners_seen = {}, {}, []
+        self.status, self.errors = "", []
+        self.fetching = False
+
+    @property
+    def paths(self):
+        """Config, seen and cache file paths (looked up each time so tests can change XDG_*)."""
+        return (xdg("XDG_CONFIG_HOME", ".config") / "config.toml", xdg("XDG_STATE_HOME", ".local/state") / "seen.json",
+                xdg("XDG_CACHE_HOME", ".cache") / "data.json")
+
+    def on_mount(self):
+        self.theme = "tokyo-night"
+        _, seen_path, cache_path = self.paths
+        if self.demo:
+            self.cfg = {"owners": ["demo-user", "demo-org"], "pinned": ["demo-org/widgets", "demo-user/notes", "demo-user/quiet"],
+                        "hidden": []}
+            self.data, self.seen = demo_data()
+            self.status = "demo data"
+        else:
+            self.load_cfg()
+            state = read_json(seen_path, {})
+            self.owners_seen, self.seen = state.get("owners", []), state.get("repos", {})
+            cache = read_json(cache_path, {})
+            self.data = cache.get("data", {}) if isinstance(cache.get("data"), dict) else {}
+            self.status = f"cached {cache['fetched']}" if "fetched" in cache else "no data yet"
+        self.push_screen(HomeScreen())
+        self.refresh_data()
+
+    def load_cfg(self):
+        """Read the config file; on a malformed file keep it untouched and show the error."""
+        try:
+            self.cfg, self.cfg_error = load_config(self.paths[0]), None
+        except ConfigError as e:
+            self.cfg_error = str(e)
+
+    def repos(self):
+        """Repos of all configured owners."""
+        return [r for o in self.cfg["owners"] for r in self.data.get(o, [])]
+
+    def edit_config(self, fn):
+        """Re-read the config (it may have been hand edited), apply `fn`, write it back."""
+        if self.demo:
+            fn(self.cfg)
+            return
+        self.load_cfg()
+        if self.cfg_error:
+            self.notify("config.toml is malformed; not changed", severity="error", markup=False)
+            return
+        fn(self.cfg)
+        save_config(self.paths[0], self.cfg)
+
+    def set_seen(self, name, time):
+        """Move the seen time of a repo forward (never back) and store it."""
+        if time > self.seen.get(name, ""):
+            self.seen[name] = time
+            self.save_seen()
+
+    def save_seen(self):
+        if not self.demo:
+            atomic_write(self.paths[1], json.dumps({"owners": self.owners_seen, "repos": self.seen}, indent=1))
+
+    def browse(self, url):
+        """Open a GitHub URL (demo: only say so)."""
+        if self.demo:
+            self.notify(f"demo: would open {url}", markup=False)
+        elif not open_url(url):
+            self.notify("refused: not a github.com URL", severity="error", markup=False)
+
+    def refresh_data(self):
+        """Reload the config and fetch all owners in a worker thread."""
+        if self.demo or self.fetching:
+            return
+        self.load_cfg()
+        self.errors = [clean(self.cfg_error)[:200]] if self.cfg_error else []
+        if self.cfg_error:
+            return self.redraw()
+        self.fetching = True
+        self.status = self.status.split(" · ")[0] + " · refreshing"
+        self.redraw()
+        owners = list(self.cfg["owners"])
+        self.run_worker(lambda: self.fetch_all(owners), thread=True, exclusive=True)
+
+    def fetch_all(self, owners):
+        """Worker thread: fetch the owners in parallel, then hand the results to the UI thread."""
+        with ThreadPoolExecutor(len(owners) or 1) as pool:
+            futures = {o: pool.submit(fetch_owner, o) for o in owners}
+        results = {}
+        for o, f in futures.items():
+            try:
+                results[o] = f.result()
+            except Exception as e:
+                results[o] = str(e) or type(e).__name__
+        self.call_from_thread(self.got_data, results)
+
+    def got_data(self, results):
+        """Merge fetched owners into the data; an owner that failed keeps its old repos."""
+        self.fetching = False
+        self.errors = [clean(v)[:80] for v in results.values() if isinstance(v, str)]
+        ok = {o: v for o, v in results.items() if not isinstance(v, str)}
+        for o, repos in ok.items():
+            self.data[o] = repos
+            if o not in self.owners_seen:  # first time we see this owner: everything counts as seen
+                self.owners_seen.append(o)
+                self.seen.update({r["name"]: newest(r) for r in repos})
+        base = self.status.split(" · ")[0]
+        if ok:
+            self.save_seen()
+            base = f"updated {datetime.now():%H:%M}"
+            atomic_write(self.paths[2], json.dumps({"fetched": f"{datetime.now():%H:%M}", "data": self.data}))
+        self.status = base
+        self.redraw()
+
+    def redraw(self):
+        """Redraw every open screen."""
+        for s in self.screen_stack:
+            if not s.is_mounted:
+                continue
+            if isinstance(s, HomeScreen):
+                s.build()
+            elif isinstance(s, PackageScreen):
+                s.refresh_view()
+
+
+def main():
+    """Parse arguments and run the app."""
+    ap = argparse.ArgumentParser(prog="just-repos", description="Open PRs and issues across your GitHub repositories.")
+    ap.add_argument("--demo", action="store_true", help="invented data; no network, no files")
+    JustRepos(demo=ap.parse_args().demo).run()
