@@ -69,7 +69,7 @@ def test_malformed_config_is_kept(xdg, monkeypatch):
     async def go():
         app = A.JustRepos()
         async with app.run_test() as pilot:
-            app.data = {"klemengit": [repo("klemengit/a")]}
+            app.data = {"alice": [repo("alice/a")]}
             app.screen.build()
             await pilot.press("p", "x", "r")
             assert app.cfg_error and "config.toml" in app.cfg_error
@@ -80,9 +80,17 @@ def test_malformed_config_is_kept(xdg, monkeypatch):
         A.load_config(cfg)
 
 
-def test_config_written_and_created(xdg):
+def test_config_written_and_created(xdg, monkeypatch):
     p = xdg / "c" / "just-repos" / "config.toml"
-    assert A.load_config(p)["pinned"][0] == "ladisk/pyidi" and p.exists()
+
+    def no_login():
+        raise A.ConfigError("no login")
+    monkeypatch.setattr(A, "own_login", no_login)
+    with pytest.raises(A.ConfigError):
+        A.load_config(p)
+    assert not p.exists()  # the next start tries again
+    monkeypatch.setattr(A, "own_login", lambda: "alice")
+    assert A.load_config(p) == {"owners": ["alice"], "pinned": [], "hidden": []} and p.exists()
     cfg = A.load_config(p)
     cfg["hidden"].append('we"ird/x')
     A.save_config(p, cfg)
@@ -93,6 +101,8 @@ def test_markup_and_control_characters_in_title(xdg):
     async def go():
         app = A.JustRepos(demo=True)
         async with app.run_test() as pilot:
+            notes = next(r for r in app.repos() if r["name"] == "demo-user/notes")
+            notes["prs"]["items"][1].update(title="[bold red]Markup[/] in a title", author="[x]bob\x1b[31m")
             await pilot.press("j", "enter")
             t = app.screen.query_one(A.Table)
             cells = [dict(t.rows)["pr:11"][2]]

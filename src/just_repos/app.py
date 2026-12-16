@@ -25,12 +25,7 @@ from textual.scroll_view import ScrollView
 from textual.strip import Strip
 from textual.widgets import Input, Static
 
-DEFAULT_CONFIG = {
-    "owners": ["klemengit", "sdypy", "ladisk"],
-    "pinned": ["ladisk/pyidi", "klemengit/just-os", "klemengit/perchd", "ladisk/just-doc",
-               "ladisk/pyEMA", "ladisk/LDAQ", "sdypy/sdypy"],
-    "hidden": [],
-}
+CONFIG_KEYS = ("owners", "pinned", "hidden")
 REPOS_QUERY = ("query($login: String!, $after: String) { repositoryOwner(login: $login) { "
                "repositories(first: 100, after: $after, isArchived: false, ownerAffiliations: OWNER) { "
                "pageInfo { hasNextPage endCursor } nodes { nameWithOwner url pushedAt } } } }")
@@ -60,16 +55,28 @@ class ConfigError(Exception):
     """The config file exists but cannot be read."""
 
 
+def own_login():
+    """Login name of the user that gh is logged in as."""
+    try:
+        p = subprocess.run(["gh", "api", "user", "--jq", ".login"], capture_output=True, text=True, timeout=20)
+        if p.returncode == 0 and p.stdout.strip():
+            return p.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    raise ConfigError("cannot get your GitHub login: install gh, run `gh auth login`, then press r")
+
+
 def load_config(path):
-    """Read the config; create it with defaults if missing; raise ConfigError if malformed."""
+    """Read the config; on the first run create it for the gh user; raise ConfigError if malformed."""
     if not path.exists():
-        save_config(path, DEFAULT_CONFIG)
-        return json.loads(json.dumps(DEFAULT_CONFIG))
+        cfg = {"owners": [own_login()], "pinned": [], "hidden": []}
+        save_config(path, cfg)
+        return cfg
     try:
         raw = tomllib.loads(path.read_text())
     except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
         raise ConfigError(f"{path}: {e}") from None
-    cfg = {k: raw.get(k, v if k == "owners" else []) for k, v in DEFAULT_CONFIG.items()}
+    cfg = {k: raw.get(k, []) for k in CONFIG_KEYS}
     for k, v in cfg.items():
         if not isinstance(v, list) or not all(isinstance(s, str) for s in v):
             raise ConfigError(f"{path}: '{k}' must be a list of strings")
@@ -79,7 +86,7 @@ def load_config(path):
 def save_config(path, cfg):
     """Write the config as TOML (comments in a hand-edited file are not kept)."""
     lines = []
-    for k in ("owners", "pinned", "hidden"):
+    for k in CONFIG_KEYS:
         lines.append(f"{k} = [" + "".join(f"\n  {json.dumps(s)}," for s in cfg[k]) + ("\n]" if cfg[k] else "]"))
     atomic_write(path, "\n".join(lines) + "\n")
 
@@ -219,14 +226,18 @@ def demo_data():
         return {"name": name, "url": f"https://github.com/{name}", "pushed": ago(pushed),
                 "prs": part("pull", prs), "issues": part("issues", issues)}
     data = {"demo-user": [
-        repo("demo-user/notes", 3, [("Add search", "ana", 3), ("[bold red]Markup[/] in a title", "[x]bob\x1b[31m", 50)],
-             [("Crash on empty file", "carl", 9)]),
+        repo("demo-user/notes", 3, [("Add full-text search", "ana", 3), ("Use a lock file", "bob", 50)],
+             [("Crash on an empty file", "carl", 9)]),
         repo("demo-user/quiet", 400, [], []),
+        repo("demo-user/plotter", 90, [], [("Log axis labels overlap", "ivy", 90), ("Export to SVG", "jan", 150)]),
         repo("demo-user/old-tool", 900, [], [("Support Python 3.14", "dee", 700)])],
         "demo-org": [
-        repo("demo-org/widgets", 30, [("Fix layout", "eve", 30)], [("Dark theme", "fay", 100), ("Typo in docs", "gus", 20)]),
-        repo("demo-org/engine", 70, [("Speed up parser", "hal", 70), ("Drop old API", "ian", 200)], [])]}
-    seen = {"demo-user/notes": ago(20), "demo-org/widgets": ago(60), "demo-org/engine": ago(300)}
+        repo("demo-org/widgets", 30, [("Fix the layout on small screens", "eve", 30)],
+             [("Dark theme", "fay", 100), ("Typo in the install docs", "gus", 20)]),
+        repo("demo-org/engine", 70, [("Speed up the parser", "hal", 70), ("Drop the old API", "ian", 200)], []),
+        repo("demo-org/website", 300, [], [("Broken link on the front page", "kim", 310)])]}
+    seen = {"demo-user/notes": ago(20), "demo-org/widgets": ago(60), "demo-org/engine": ago(100),
+            "demo-user/plotter": ago(80), "demo-user/old-tool": ago(600), "demo-org/website": ago(200)}
     url = "https://github.com/demo-org/widgets/"
     mine = {"assigned": [url + "issues/10", url + "issues/11"], "mentioned": [url + "pull/10", url + "issues/11"]}
     return data, seen, mine
@@ -571,7 +582,7 @@ class JustRepos(App):
     def __init__(self, demo=False):
         super().__init__()
         self.demo = demo
-        self.cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+        self.cfg = {k: [] for k in CONFIG_KEYS}
         self.cfg_error = None
         self.data, self.seen, self.owners_seen = {}, {}, []
         self.mine = {"assigned": [], "mentioned": []}
@@ -651,7 +662,7 @@ class JustRepos(App):
             return
         self.load_cfg()
         if self.cfg_error:
-            self.notify("config.toml is malformed; not changed", severity="error", markup=False)
+            self.notify("no change: the config cannot be read", severity="error", markup=False)
             return
         fn(self.cfg)
         save_config(self.paths[0], self.cfg)

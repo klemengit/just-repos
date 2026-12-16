@@ -3,6 +3,10 @@ name = "just-repos"
 version = "0.1.0"
 description = "Terminal list of open pull requests and issues across your GitHub repositories"
 readme = "README.md"
+license = "MIT"
+authors = [
+    { name = "Klemen Zaletelj", email = "zaletelj.klemen@gmail.com" }
+]
 requires-python = ">=3.13"
 dependencies = [
     "textual>=8.2.8",
