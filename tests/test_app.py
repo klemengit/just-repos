@@ -95,9 +95,9 @@ def test_markup_and_control_characters_in_title(xdg):
         async with app.run_test() as pilot:
             await pilot.press("j", "enter")
             t = app.screen.query_one(A.Table)
-            cells = [t.get_row(k.key)[2] for k in t.ordered_rows if str(k.key.value) == "pr:11"]
+            cells = [dict(t.rows)["pr:11"][2]]
             assert cells[0].plain == "[bold red]Markup[/] in a title" and not cells[0].spans
-            author = t.get_row("pr:11")[4]
+            author = dict(t.rows)["pr:11"][4]
             assert author.plain == "[x]bob [31m" and "\x1b" not in author.plain
     run(go())
     assert A.clean("a\x1b[31m\nb") == "a [31m b"
@@ -129,16 +129,16 @@ def test_screen_flow_and_markers_stay_until_leaving():
             assert isinstance(app.screen, A.PackageScreen)
             before = app.seen["demo-user/notes"]
             t2 = app.screen.query_one(A.Table)
-            marks = [t2.get_row(k.key)[0].plain for k in t2.ordered_rows if not k.key.value.startswith("hdr:")]
+            marks = [c[0].plain for k, c in t2.rows if not k.startswith("hdr:")]
             assert marks == ["●", " ", "●"]  # new: PR 3 h, issue 9 h; not PR 50 h
             await pilot.press("j", "j")
             assert t2.key() == "is:10"
             await pilot.press("h")
             assert app.screen is home
             assert app.seen["demo-user/notes"] == before  # newest item time, GitHub's clock
-            assert "+" not in home.query_one(A.Table).get_row("demo-user/notes")[1].plain
+            assert "+" not in dict(t.rows)["demo-user/notes"][1].plain
             await pilot.press("slash", "w", "i", "d")
-            assert t.row_count == 2  # PINNED heading + widgets
+            assert len(t.rows) == 2  # PINNED heading + widgets
             await pilot.press("escape")
             assert home.needle == ""
     run(go())
@@ -149,13 +149,13 @@ def test_mine_filter_and_quit():
         app = A.JustRepos(demo=True)
         async with app.run_test() as pilot:
             t = app.screen.query_one(A.Table)
-            assert t.get_row("demo-org/widgets")[3].plain == "3"
-            assert t.get_row("demo-user/notes")[3].plain == ""
+            assert dict(t.rows)["demo-org/widgets"][3].plain == "3"
+            assert dict(t.rows)["demo-user/notes"][3].plain == ""
             before = app.seen["demo-org/widgets"]
             await pilot.press("m")
-            assert app.show == "assigned" and t.row_count == 2  # PINNED heading + widgets
+            assert app.show == "assigned" and len(t.rows) == 2  # PINNED heading + widgets
             await pilot.press("l")
-            keys = [k.key.value for k in app.screen.query_one(A.Table).ordered_rows]
+            keys = [k for k, _ in app.screen.query_one(A.Table).rows]
             assert [k for k in keys if not k.startswith("hdr:")] == ["is:10", "is:11"]
             await pilot.press("h")
             assert app.seen["demo-org/widgets"] == before  # a filtered view hides items: not seen
@@ -163,4 +163,23 @@ def test_mine_filter_and_quit():
             assert app.show == "all" and app.is_running
             await pilot.press("l", "escape")
         assert app.seen["demo-org/widgets"] > before and not app.is_running
+    run(go())
+
+
+def test_table_paging_scrolling_and_click():
+    async def go():
+        app = A.JustRepos(demo=True)
+        async with app.run_test(size=(80, 6)) as pilot:  # 3 rows visible under the column header
+            t = app.screen.query_one(A.Table)
+            await pilot.press("pagedown")
+            assert t.key() == "demo-user/old-tool" and t.scroll_offset.y == len(t.rows) - 3
+            await pilot.press("j")
+            assert t.key() == "demo-user/old-tool"
+            await pilot.press("pageup")
+            assert t.key() == "demo-org/widgets" and t.scroll_offset.y == 0  # PINNED is visible again
+            await pilot.click(A.Table, offset=(5, 3))
+            assert t.key() == "demo-user/notes" and app.screen.query(A.Table)
+            await pilot.click(A.Table, offset=(5, 3))
+            await pilot.pause()
+            assert isinstance(app.screen, A.PackageScreen)
     run(go())

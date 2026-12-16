@@ -18,8 +18,12 @@ from pathlib import Path
 from rich.text import Text
 from textual.app import App
 from textual.binding import Binding
+from textual.geometry import Size
+from textual.message import Message
 from textual.screen import Screen
-from textual.widgets import DataTable, Footer, Input, Static
+from textual.scroll_view import ScrollView
+from textual.strip import Strip
+from textual.widgets import Input, Static
 
 DEFAULT_CONFIG = {
     "owners": ["klemengit", "sdypy", "ladisk"],
@@ -235,47 +239,111 @@ def demo_data():
 
 # ---- widgets -------------------------------------------------------------------------------
 
-class Table(DataTable):
-    """Row table with heading rows (key 'hdr:...') that the cursor skips."""
+class Table(ScrollView, can_focus=True):
+    """Row table that draws its own lines; the cursor skips heading rows (key 'hdr:...').
 
-    BINDINGS = [Binding("j", "cursor_down", show=False), Binding("k", "cursor_up", show=False),
-                Binding("enter", "select_cursor", "open")]
+    Line 0 is the column header and stays in place; row i is on line i + 1 minus the scroll offset.
+    """
 
-    def on_mount(self):
-        self.cursor_type = "row"
+    BINDINGS = [Binding("j,down", "step(1)", show=False), Binding("k,up", "step(-1)", show=False),
+                Binding("pagedown", "step(20)", show=False), Binding("pageup", "step(-20)", show=False),
+                Binding("enter", "select", "open")]
+    COMPONENT_CLASSES = {"table--cursor", "table--header"}
+    DEFAULT_CSS = """
+    Table { height: 1fr; overflow-x: hidden; }
+    Table > .table--cursor { background: $block-cursor-background; color: $block-cursor-foreground; }
+    Table > .table--header { color: $foreground; text-style: bold; background: $panel; }
+    """
+
+    class Selected(Message):
+        """Enter, or a click on the row under the cursor."""
+
+    def __init__(self):
+        super().__init__()
+        self.columns, self.rows, self.cursor, self.lines = [], [], 0, {}
 
     def key(self):
         """Key of the row under the cursor, or None."""
-        return self.ordered_rows[self.cursor_row].key.value if self.row_count else None
-
-    def step(self, d):
-        """Move the cursor `d` rows, skipping headings."""
-        i = self.cursor_row + d
-        while 0 <= i < self.row_count and self.ordered_rows[i].key.value.startswith("hdr:"):
-            i += d
-        if 0 <= i < self.row_count:
-            self.move_cursor(row=i)
-
-    def action_cursor_down(self):
-        self.step(1)
-
-    def action_cursor_up(self):
-        self.step(-1)
+        return self.rows[self.cursor][0] if self.rows else None
 
     def fill(self, columns, rows):
-        """Rebuild from `columns` [(label, width)] and `rows` [(key, cells)]; keep the cursor on its row."""
-        keep, old = self.key(), self.cursor_row
-        self.clear(columns=True)
-        for label, width in columns:
-            self.add_column(label, width=width)
-        for key, cells in rows:
-            self.add_row(*cells, key=key)
+        """Show `rows` [(key, cells)] under `columns` [(label, width)]; keep the cursor on its row."""
+        if (columns, rows) == (self.columns, self.rows):
+            return
+        keep = self.key()
+        self.columns, self.rows, self.lines = columns, rows, {}
         real = [i for i, (k, _) in enumerate(rows) if not k.startswith("hdr:")]
-        at = next((i for i, (k, _) in enumerate(rows) if k == keep), None)
-        if at is None and real:
-            at = min(real, key=lambda i: abs(i - old))
-        if at is not None:
-            self.move_cursor(row=at)
+        same = [i for i in real if rows[i][0] == keep]
+        self.cursor = (same or sorted(real, key=lambda i: abs(i - self.cursor)) or [0])[0]
+        self.virtual_size = Size(self.size.width, len(rows) + 1)
+        self.show_cursor()
+        self.refresh()
+
+    def show_cursor(self):
+        """Scroll as little as needed to have the cursor row on screen (and a heading just above it)."""
+        page, top = max(self.size.height - 1, 1), self.scroll_offset.y
+        first = self.cursor - 1 if self.cursor and self.rows[self.cursor - 1][0].startswith("hdr:") else self.cursor
+        y = min(max(top, self.cursor - page + 1), first)
+        if y != top:
+            self.scroll_to(y=y, animate=False, immediate=True)
+
+    def action_step(self, d):
+        """Move the cursor `d` rows; headings are skipped, and it stops at the first and last row."""
+        real = [i for i, (k, _) in enumerate(self.rows) if not k.startswith("hdr:")]
+        if not real:
+            return
+        ahead = [i for i in real if (i >= self.cursor + d if d > 0 else i <= self.cursor + d)]
+        old, self.cursor = self.cursor, (ahead[0] if d > 0 else ahead[-1]) if ahead else real[-1 if d > 0 else 0]
+        for row in (old, self.cursor):
+            self.refresh_line(row + 1)
+        self.show_cursor()
+
+    def action_select(self):
+        self.post_message(self.Selected())
+
+    def on_click(self, event):
+        i = event.y - 1 + self.scroll_offset.y
+        if event.y and 0 <= i < len(self.rows) and not self.rows[i][0].startswith("hdr:"):
+            if i == self.cursor:
+                return self.action_select()
+            self.action_step(i - self.cursor)
+
+    def on_resize(self):
+        self.lines = {}
+        if self.rows:
+            self.show_cursor()
+
+    def notify_style_update(self):
+        super().notify_style_update()
+        self.lines = {}
+
+    def render_line(self, y):
+        """Return screen line `y`; drawn lines are kept until the rows or the size change."""
+        i = y - 1 + self.scroll_offset.y if y else -1
+        if i >= len(self.rows):
+            return Strip.blank(self.size.width, self.rich_style)
+        at = (i, i == self.cursor)
+        if at not in self.lines:
+            cells = self.rows[i][1] if y else [Text(label) for label, _ in self.columns]
+            line = Text(" ", end="")
+            for cell, (_, width) in zip(cells, self.columns):
+                cell = cell.copy()
+                cell.truncate(width, overflow="ellipsis", pad=True)
+                line.append_text(cell).append("  ")
+            if y == 0 or i == self.cursor:
+                line.stylize(self.get_component_rich_style("table--cursor" if y else "table--header"))
+            self.lines[at] = Strip(line.render(self.app.console)).adjust_cell_length(self.size.width).apply_style(
+                self.rich_style)
+        return self.lines[at]
+
+
+def key_bar(keys, accent):
+    """Bottom line that names the keys, from 'key label, key label'."""
+    line = Text(no_wrap=True, overflow="ellipsis")
+    for item in keys.split(", "):
+        key, label = item.split(" ", 1)
+        line.append(key, style=f"bold {accent}").append(f" {label}  ")
+    return Static(line, classes="keys")
 
 
 def heading(text, n, at=0):
@@ -311,7 +379,8 @@ class HomeScreen(Screen):
         yield Static(id="status")
         yield Input(placeholder="filter by name", id="filter")
         yield Table()
-        yield Footer()
+        yield key_bar("l open, p pin, J/K move, x hide, / filter, m mine, o browser, a all seen, r refresh, q quit",
+                      self.app.current_theme.accent)
 
     def on_mount(self):
         self.query_one(Input).display = False
@@ -357,7 +426,7 @@ class HomeScreen(Screen):
         key = self.query_one(Table).key()
         return next((r for r in self.app.repos() if r["name"] == key), None)
 
-    def on_data_table_row_selected(self):
+    def on_table_selected(self):
         self.action_open()
 
     def action_open(self):
@@ -423,7 +492,8 @@ class HomeScreen(Screen):
 class PackageScreen(Screen):
     """Screen 2: pull requests and issues of one package."""
 
-    BINDINGS = [Binding("o", "browser", "browser"), Binding("m", "app.show_next", "mine"), Binding("h", "back", "back"), Binding("q,escape", "quit", "quit")]
+    BINDINGS = [Binding("o", "browser", "browser"), Binding("m", "app.show_next", "mine"),
+                Binding("h", "back", "back"), Binding("q,escape", "quit", "quit")]
 
     def __init__(self, repo_name):
         super().__init__()
@@ -434,7 +504,7 @@ class PackageScreen(Screen):
     def compose(self):
         yield Static(id="head")
         yield Table()
-        yield Footer()
+        yield key_bar("o browser, m mine, h back, q quit", self.app.current_theme.accent)
 
     def on_mount(self):
         self.query_one(Table).focus()
@@ -478,7 +548,7 @@ class PackageScreen(Screen):
         cols = [("", 1), ("#", 6), ("title", max(w - 61, 20)), ("you", 13), ("author", 16), ("age", 6)]
         self.query_one(Table).fill(cols, rows)
 
-    def on_data_table_row_selected(self):
+    def on_table_selected(self):
         self.action_browser()
 
     def action_browser(self):
@@ -500,7 +570,8 @@ class JustRepos(App):
     """The application: holds config, data and seen times; fetches in a worker."""
 
     TITLE = "just-repos"
-    CSS = "#status { padding: 0 1; } #filter { margin: 0 1; }"
+    CSS = "#status, #head { padding: 0 1; height: 1; } #filter { margin: 0 1; } .keys { padding: 0 1; height: 1; background: $panel; }"
+    ENABLE_COMMAND_PALETTE = False
 
     def __init__(self, demo=False):
         super().__init__()
