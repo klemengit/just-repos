@@ -301,8 +301,9 @@ class HomeScreen(Screen):
     BINDINGS = [
         Binding("l", "open", show=False), Binding("p", "pin", "pin"), Binding("J", "move(1)", "move", key_display="J/K"),
         Binding("K", "move(-1)", show=False), Binding("x", "hide", "hide"), Binding("slash", "filter", "filter", key_display="/"),
+        Binding("m", "app.show_next", "mine"),
         Binding("o", "browser", "browser"), Binding("a", "all_seen", "all seen"), Binding("r", "refresh", "refresh"),
-        Binding("q", "app.quit", "quit"), Binding("escape", "clear", show=False),
+        Binding("q", "app.quit", "quit"), Binding("escape", "escape", show=False),
     ]
     needle = ""
 
@@ -328,25 +329,27 @@ class HomeScreen(Screen):
         app = self.app
         status = Text("just-repos  ", style="bold")
         status.append(app.status)
+        status.append(app.show_label(), style=f"bold {app.current_theme.accent}")
         if app.errors:
             status.append("  " + "; ".join(app.errors), style="bold red")
         self.query_one("#status", Static).update(status)
-        pinned, others = group(app.repos(), app.cfg, self.needle)
+        pinned, others = group(app.shown_repos(), app.cfg, self.needle)
         acc, w = app.current_theme.accent, max(app.size.width, 40)
         rows = []
         for title, repos in (("PINNED", pinned), ("OTHERS", others)):
             if not repos:
                 continue
-            rows.append(heading(title, 4))
+            rows.append(heading(title, 5))
             for r in repos:
                 seen = app.seen.get(r["name"])
                 owner, name = r["name"].split("/", 1)
                 cells = [Text.assemble((owner + "/", "dim"), name)]
                 for part in ("prs", "issues"):
                     cells.append(count(r[part]["total"], sum(is_new(i, seen) for i in r[part]["items"]), acc))
-                cells.append(Text(age(activity(r))))
+                you = sum(app.is_mine(i) for i in all_items(r))
+                cells += [Text(str(you or ""), style=f"bold {acc}"), Text(age(activity(r)))]
                 rows.append((r["name"], cells))
-        cols = [("package", min(max(w - 36, 20), 60)), ("PRs", 8), ("issues", 8), ("last", 8)]
+        cols = [("package", min(max(w - 42, 20), 60)), ("PRs", 8), ("issues", 8), ("you", 4), ("last", 8)]
         self.query_one(Table).fill(cols, rows)
 
     def current(self):
@@ -394,8 +397,12 @@ class HomeScreen(Screen):
     def on_input_submitted(self):
         self.query_one(Table).focus()
 
-    def action_clear(self):
+    def action_escape(self):
+        """Clear the filters; with none active, quit."""
         box = self.query_one(Input)
+        if not box.display and self.app.show == "all":
+            return self.app.exit()
+        self.app.show = "all"
         box.value, box.display, self.needle = "", False, ""
         self.query_one(Table).focus()
         self.build()
@@ -416,7 +423,7 @@ class HomeScreen(Screen):
 class PackageScreen(Screen):
     """Screen 2: pull requests and issues of one package."""
 
-    BINDINGS = [Binding("o", "browser", "browser"), Binding("h,escape,q", "back", "back")]
+    BINDINGS = [Binding("o", "browser", "browser"), Binding("m", "app.show_next", "mine"), Binding("h", "back", "back"), Binding("q,escape", "quit", "quit")]
 
     def __init__(self, repo_name):
         super().__init__()
@@ -443,8 +450,8 @@ class PackageScreen(Screen):
         return next((r for r in self.app.repos() if r["name"] == self.repo_name), None)
 
     def mark_seen(self):
-        """Store the newest item time shown so far as seen."""
-        if r := self.repo():
+        """Store the newest item time as seen, unless a filter hides some of the items."""
+        if self.app.show == "all" and (r := self.repo()):
             self.app.set_seen(self.repo_name, newest(r))
 
     def refresh_view(self):
@@ -452,8 +459,10 @@ class PackageScreen(Screen):
         r = self.repo()
         if not r:
             return
+        r = self.app.only_shown(r)
         owner, name = r["name"].split("/", 1)
-        self.query_one("#head", Static).update(Text.assemble((owner + "/", "dim"), (name, "bold")))
+        self.query_one("#head", Static).update(Text.assemble(
+            (owner + "/", "dim"), (name, "bold"), (self.app.show_label(), f"bold {self.app.current_theme.accent}")))
         acc, w = self.app.current_theme.accent, max(self.app.size.width, 40)
         rows, self.items = [], {}
         for title, part, kind in (("PULL REQUESTS", "prs", "pr"), ("ISSUES", "issues", "is")):
@@ -480,6 +489,10 @@ class PackageScreen(Screen):
         self.mark_seen()
         self.app.pop_screen()
 
+    def action_quit(self):
+        self.mark_seen()
+        self.app.exit()
+
 
 # ---- app -----------------------------------------------------------------------------------
 
@@ -496,6 +509,7 @@ class JustRepos(App):
         self.cfg_error = None
         self.data, self.seen, self.owners_seen = {}, {}, []
         self.mine = {"assigned": [], "mentioned": []}
+        self.show = "all"  # or "assigned" or "mentioned"
         self.status, self.errors = "", []
         self.fetching = False
 
@@ -534,6 +548,35 @@ class JustRepos(App):
     def repos(self):
         """Repos of all configured owners."""
         return [r for o in self.cfg["owners"] for r in self.data.get(o, [])]
+
+    def is_mine(self, item):
+        """Whether the user is assigned to the item or mentioned in it."""
+        return item["url"] in self.mine["assigned"] or item["url"] in self.mine["mentioned"]
+
+    def only_shown(self, repo):
+        """Copy of a repo with only the items that the `m` filter lets through."""
+        if self.show == "all":
+            return repo
+        parts = {}
+        for part in ("prs", "issues"):
+            items = [i for i in repo[part]["items"] if i["url"] in self.mine[self.show]]
+            parts[part] = {"total": len(items), "items": items}
+        return {**repo, **parts}
+
+    def shown_repos(self):
+        """Repos for the package list; with the `m` filter on, only those with matching items."""
+        repos = [self.only_shown(r) for r in self.repos()]
+        return repos if self.show == "all" else [r for r in repos if all_items(r)]
+
+    def show_label(self):
+        """Text for the top line that names the active `m` filter."""
+        return {"all": "", "assigned": "  only assigned to you", "mentioned": "  only mentioning you"}[self.show]
+
+    def action_show_next(self):
+        """Switch between all, assigned and mentioned items."""
+        order = ["all", "assigned", "mentioned"]
+        self.show = order[(order.index(self.show) + 1) % 3]
+        self.redraw()
 
     def edit_config(self, fn):
         """Re-read the config (it may have been hand edited), apply `fn`, write it back."""

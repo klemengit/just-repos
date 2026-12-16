@@ -142,3 +142,25 @@ def test_screen_flow_and_markers_stay_until_leaving():
             await pilot.press("escape")
             assert home.needle == ""
     run(go())
+
+
+def test_mine_filter_and_quit():
+    async def go():
+        app = A.JustRepos(demo=True)
+        async with app.run_test() as pilot:
+            t = app.screen.query_one(A.Table)
+            assert t.get_row("demo-org/widgets")[3].plain == "3"
+            assert t.get_row("demo-user/notes")[3].plain == ""
+            before = app.seen["demo-org/widgets"]
+            await pilot.press("m")
+            assert app.show == "assigned" and t.row_count == 2  # PINNED heading + widgets
+            await pilot.press("l")
+            keys = [k.key.value for k in app.screen.query_one(A.Table).ordered_rows]
+            assert [k for k in keys if not k.startswith("hdr:")] == ["is:10", "is:11"]
+            await pilot.press("h")
+            assert app.seen["demo-org/widgets"] == before  # a filtered view hides items: not seen
+            await pilot.press("escape")
+            assert app.show == "all" and app.is_running
+            await pilot.press("l", "escape")
+        assert app.seen["demo-org/widgets"] > before and not app.is_running
+    run(go())
