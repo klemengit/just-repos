@@ -336,6 +336,7 @@ class Table(ScrollView, can_focus=True):
                 cell = cell.copy()
                 cell.truncate(width, overflow="ellipsis", pad=True)
                 line.append_text(cell).append("  ")
+            line.pad_right(max(self.size.width - line.cell_len, 0))
             if y == 0 or i == self.cursor:
                 line.stylize(self.get_component_rich_style("table--cursor" if y else "table--header"))
             self.lines[at] = Strip(line.render(self.app.console)).adjust_cell_length(self.size.width).apply_style(
