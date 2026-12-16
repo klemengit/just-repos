@@ -32,14 +32,16 @@ def test_new_rule():
 
 def test_first_run_marks_everything_seen_then_new_items_show(xdg, monkeypatch):
     monkeypatch.setattr(A, "fetch_owner", lambda login: [])
+    monkeypatch.setattr(A, "fetch_mine", lambda owners: {"assigned": [], "mentioned": []})
     async def go():
         app = A.JustRepos()
         old = repo("o/r", prs=[(1, "2026-02-01T00:00:00Z")])
         async with app.run_test():
-            app.got_data({"o": [old]})
+            app.got_data({"o": [old]}, {"assigned": ["u"], "mentioned": []})
             assert app.seen["o/r"] == "2026-02-01T00:00:00Z"
             newer = repo("o/r", prs=[(1, "2026-02-01T00:00:00Z"), (2, "2026-03-01T00:00:00Z")])
-            app.got_data({"o": [newer]})
+            app.got_data({"o": [newer]}, "mentioned: failed")
+            assert app.mine["assigned"] == ["u"] and app.errors == ["mentioned: failed"]
             assert A.is_new(newer["prs"]["items"][1], app.seen["o/r"])
             assert not A.is_new(newer["prs"]["items"][0], app.seen["o/r"])
     run(go())
@@ -62,6 +64,7 @@ def test_malformed_config_is_kept(xdg, monkeypatch):
     cfg.parent.mkdir(parents=True)
     cfg.write_text("owners = [oops\n")
     monkeypatch.setattr(A, "fetch_owner", lambda login: [])
+    monkeypatch.setattr(A, "fetch_mine", lambda owners: {"assigned": [], "mentioned": []})
 
     async def go():
         app = A.JustRepos()
@@ -94,7 +97,7 @@ def test_markup_and_control_characters_in_title(xdg):
             t = app.screen.query_one(A.Table)
             cells = [t.get_row(k.key)[2] for k in t.ordered_rows if str(k.key.value) == "pr:11"]
             assert cells[0].plain == "[bold red]Markup[/] in a title" and not cells[0].spans
-            author = t.get_row("pr:11")[3]
+            author = t.get_row("pr:11")[4]
             assert author.plain == "[x]bob [31m" and "\x1b" not in author.plain
     run(go())
     assert A.clean("a\x1b[31m\nb") == "a [31m b"

@@ -33,6 +33,8 @@ QUERY = ("query($login: String!, $n: Int!, $after: String) { repositoryOwner(log
          "repositories(first: $n, after: $after, isArchived: false, ownerAffiliations: OWNER, "
          "orderBy: {field: PUSHED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } "
          "nodes { nameWithOwner url pushedAt pullRequests" + ITEMS + " issues" + ITEMS + " } } } }")
+MINE_QUERY = ("query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 100, after: $after) { "
+              "pageInfo { hasNextPage endCursor } nodes { ... on Issue { url } ... on PullRequest { url } } } }")
 CONTROL = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
 
 
@@ -93,21 +95,36 @@ class FetchError(Exception):
     """gh failed or GitHub answered with an error."""
 
 
-def gh_page(login, n, after):
-    """Run one GraphQL request through gh and return the `repositories` object."""
-    cmd = ["gh", "api", "graphql", "-f", f"query={QUERY}", "-f", f"login={login}", "-F", f"n={n}"]
+def gh_graphql(label, field, query, *args, after=None):
+    """Run one GraphQL request through gh and return its `field`; `label` names it in errors."""
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}", *args]
     if after:
         cmd += ["-f", f"after={after}"]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         out = json.loads(p.stdout) if p.stdout.strip() else {}
     except (OSError, subprocess.TimeoutExpired, ValueError) as e:
-        raise FetchError(f"{login}: {type(e).__name__}") from None
-    owner = (out.get("data") or {}).get("repositoryOwner")
-    if not owner:
-        msg = ((p.stderr.strip().splitlines() or [""])[0] or json.dumps(out.get("errors", "no such owner")))[:120]
-        raise FetchError(f"{login}: {clean(msg)}")
-    return owner["repositories"]
+        raise FetchError(f"{label}: {type(e).__name__}") from None
+    found = (out.get("data") or {}).get(field)
+    if not found:
+        msg = ((p.stderr.strip().splitlines() or [""])[0] or json.dumps(out.get("errors", "not found")))[:120]
+        raise FetchError(f"{label}: {clean(msg)}")
+    return found
+
+
+def fetch_mine(owners):
+    """Return the URLs of open items where the logged-in user is assigned or mentioned."""
+    mine = {}
+    for kind, term in (("assigned", "assignee:@me"), ("mentioned", "mentions:@me")):
+        q = " ".join(["is:open", "archived:false", term, *(f"user:{o}" for o in owners)])
+        mine[kind], after = [], None
+        while True:
+            page = gh_graphql(kind, "search", MINE_QUERY, "-f", f"q={q}", after=after)
+            mine[kind] += [n["url"] for n in page["nodes"] if n]
+            if not page["pageInfo"]["hasNextPage"]:
+                break
+            after = page["pageInfo"]["endCursor"]
+    return mine
 
 
 def fetch_owner(login):
@@ -116,7 +133,8 @@ def fetch_owner(login):
         try:
             repos, after = [], None
             while True:
-                page = gh_page(login, n, after)
+                page = gh_graphql(login, "repositoryOwner", QUERY, "-f", f"login={login}", "-F", f"n={n}",
+                                  after=after)["repositories"]
                 repos += [normal(r) for r in page["nodes"] if r["nameWithOwner"].lower().startswith(login.lower() + "/")]
                 if not page["pageInfo"]["hasNextPage"]:
                     return repos
@@ -190,7 +208,7 @@ def open_url(url):
 
 
 def demo_data():
-    """Invented repos and seen times for --demo."""
+    """Invented repos, seen times and assigned/mentioned URLs for --demo."""
     now = datetime.now(UTC)
     ago = lambda h: (now - timedelta(hours=h)).isoformat()
 
@@ -210,7 +228,9 @@ def demo_data():
         repo("demo-org/widgets", 30, [("Fix layout", "eve", 30)], [("Dark theme", "fay", 100), ("Typo in docs", "gus", 20)]),
         repo("demo-org/engine", 70, [("Speed up parser", "hal", 70), ("Drop old API", "ian", 200)], [])]}
     seen = {"demo-user/notes": ago(20), "demo-org/widgets": ago(60), "demo-org/engine": ago(300)}
-    return data, seen
+    url = "https://github.com/demo-org/widgets/"
+    mine = {"assigned": [url + "issues/10", url + "issues/11"], "mentioned": [url + "pull/10", url + "issues/11"]}
+    return data, seen, mine
 
 
 # ---- widgets -------------------------------------------------------------------------------
@@ -382,7 +402,7 @@ class HomeScreen(Screen):
 
     def action_browser(self):
         if r := self.current():
-            self.app.browse(r["url"])
+            self.app.browse(r["url"], r["name"])
 
     def action_all_seen(self):
         for r in self.app.repos():
@@ -437,14 +457,16 @@ class PackageScreen(Screen):
         acc, w = self.app.current_theme.accent, max(self.app.size.width, 40)
         rows, self.items = [], {}
         for title, part, kind in (("PULL REQUESTS", "prs", "pr"), ("ISSUES", "issues", "is")):
-            rows.append(heading(f"{title} ({r[part]['total']})", 5, at=2))
+            rows.append(heading(f"{title} ({r[part]['total']})", 6, at=2))
             for i in r[part]["items"]:
                 key = f"{kind}:{i['number']}"
                 self.items[key] = i
                 mark = Text("●", style=f"bold {acc}") if is_new(i, self.baseline) else Text(" ")
+                you = Text("assigned " if i["url"] in self.app.mine["assigned"] else "", style=f"bold {acc}")
+                you.append("@you" if i["url"] in self.app.mine["mentioned"] else "")
                 rows.append((key, [mark, Text(f"#{i['number']}"), Text(clean(i["title"]), no_wrap=True, overflow="ellipsis"),
-                                   Text(clean(i["author"]), style="dim"), Text(age(i["updated"]))]))
-        cols = [("", 1), ("#", 6), ("title", max(w - 46, 20)), ("author", 16), ("age", 6)]
+                                   you, Text(clean(i["author"]), style="dim"), Text(age(i["updated"]))]))
+        cols = [("", 1), ("#", 6), ("title", max(w - 61, 20)), ("you", 13), ("author", 16), ("age", 6)]
         self.query_one(Table).fill(cols, rows)
 
     def on_data_table_row_selected(self):
@@ -452,7 +474,7 @@ class PackageScreen(Screen):
 
     def action_browser(self):
         if i := self.items.get(self.query_one(Table).key()):
-            self.app.browse(i["url"])
+            self.app.browse(i["url"], f"{self.repo_name} #{i['number']}")
 
     def action_back(self):
         self.mark_seen()
@@ -473,6 +495,7 @@ class JustRepos(App):
         self.cfg = json.loads(json.dumps(DEFAULT_CONFIG))
         self.cfg_error = None
         self.data, self.seen, self.owners_seen = {}, {}, []
+        self.mine = {"assigned": [], "mentioned": []}
         self.status, self.errors = "", []
         self.fetching = False
 
@@ -488,7 +511,7 @@ class JustRepos(App):
         if self.demo:
             self.cfg = {"owners": ["demo-user", "demo-org"], "pinned": ["demo-org/widgets", "demo-user/notes", "demo-user/quiet"],
                         "hidden": []}
-            self.data, self.seen = demo_data()
+            self.data, self.seen, self.mine = demo_data()
             self.status = "demo data"
         else:
             self.load_cfg()
@@ -496,6 +519,7 @@ class JustRepos(App):
             self.owners_seen, self.seen = state.get("owners", []), state.get("repos", {})
             cache = read_json(cache_path, {})
             self.data = cache.get("data", {}) if isinstance(cache.get("data"), dict) else {}
+            self.mine = cache.get("mine", self.mine)
             self.status = f"cached {cache['fetched']}" if "fetched" in cache else "no data yet"
         self.push_screen(HomeScreen())
         self.refresh_data()
@@ -533,11 +557,15 @@ class JustRepos(App):
         if not self.demo:
             atomic_write(self.paths[1], json.dumps({"owners": self.owners_seen, "repos": self.seen}, indent=1))
 
-    def browse(self, url):
-        """Open a GitHub URL (demo: only say so)."""
-        if self.demo:
-            self.notify(f"demo: would open {url}", markup=False)
-        elif not open_url(url):
+    def browse(self, url, name):
+        """Open a GitHub URL and say so (demo: only say so)."""
+        try:
+            ok = self.demo or open_url(url)
+        except OSError as e:
+            return self.notify(f"cannot start xdg-open: {e.strerror}", severity="error", markup=False)
+        if ok:
+            self.notify(f"{'demo: would open' if self.demo else 'Opening'} {name} in the browser", timeout=3, markup=False)
+        else:
             self.notify("refused: not a github.com URL", severity="error", markup=False)
 
     def refresh_data(self):
@@ -556,20 +584,27 @@ class JustRepos(App):
 
     def fetch_all(self, owners):
         """Worker thread: fetch the owners in parallel, then hand the results to the UI thread."""
-        with ThreadPoolExecutor(len(owners) or 1) as pool:
+        with ThreadPoolExecutor(len(owners) + 1) as pool:
             futures = {o: pool.submit(fetch_owner, o) for o in owners}
+            mine = pool.submit(fetch_mine, owners)
         results = {}
         for o, f in futures.items():
             try:
                 results[o] = f.result()
             except Exception as e:
                 results[o] = str(e) or type(e).__name__
-        self.call_from_thread(self.got_data, results)
+        try:
+            mine = mine.result()
+        except Exception as e:
+            mine = str(e) or type(e).__name__
+        self.call_from_thread(self.got_data, results, mine)
 
-    def got_data(self, results):
-        """Merge fetched owners into the data; an owner that failed keeps its old repos."""
+    def got_data(self, results, mine):
+        """Merge fetched data; whatever failed (then it is an error text) keeps its old value."""
         self.fetching = False
-        self.errors = [clean(v)[:80] for v in results.values() if isinstance(v, str)]
+        self.errors = [clean(v)[:80] for v in [*results.values(), mine] if isinstance(v, str)]
+        if not isinstance(mine, str):
+            self.mine = mine
         ok = {o: v for o, v in results.items() if not isinstance(v, str)}
         for o, repos in ok.items():
             self.data[o] = repos
@@ -580,7 +615,8 @@ class JustRepos(App):
         if ok:
             self.save_seen()
             base = f"updated {datetime.now():%H:%M}"
-            atomic_write(self.paths[2], json.dumps({"fetched": f"{datetime.now():%H:%M}", "data": self.data}))
+            atomic_write(self.paths[2], json.dumps({"fetched": f"{datetime.now():%H:%M}", "data": self.data,
+                                                    "mine": self.mine}))
         self.status = base
         self.redraw()
 

@@ -13,7 +13,7 @@ Needs Python 3.13+, [uv](https://docs.astral.sh/uv/) and the GitHub CLI `gh`, al
 
 Package list: `j`/`k` or arrows move, `l` or `Enter` open, `p` pin/unpin, `J`/`K` move a pinned package down/up, `x` hide, `/` filter by name (`Esc` clears), `o` open the repo in the browser, `a` mark all as seen, `r` refresh, `q` quit.
 
-One package: `j`/`k` move, `Enter` or `o` open the item in the browser, `h`, `Esc` or `q` back.
+One package: `j`/`k` move, `Enter` or `o` open the item in the browser, `h`, `Esc` or `q` back. The "you" column shows `assigned` when the item is assigned to you and `@you` when you are mentioned in it.
 
 `+N` beside a count (and a dot on screen 2) marks items updated since you last opened that package.
 
