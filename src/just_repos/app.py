@@ -11,9 +11,9 @@ import os
 import re
 import subprocess
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, UTC
 from pathlib import Path
+from threading import Thread
 
 from rich.text import Text
 from textual.app import App
@@ -31,14 +31,13 @@ DEFAULT_CONFIG = {
                "ladisk/pyEMA", "ladisk/LDAQ", "sdypy/sdypy"],
     "hidden": [],
 }
-ITEMS = "(states: OPEN, first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) " \
-        "{ totalCount nodes { number title url updatedAt author { login } } }"
-QUERY = ("query($login: String!, $n: Int!, $after: String) { repositoryOwner(login: $login) { "
-         "repositories(first: $n, after: $after, isArchived: false, ownerAffiliations: OWNER, "
-         "orderBy: {field: PUSHED_AT, direction: DESC}) { pageInfo { hasNextPage endCursor } "
-         "nodes { nameWithOwner url pushedAt pullRequests" + ITEMS + " issues" + ITEMS + " } } } }")
-MINE_QUERY = ("query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 100, after: $after) { "
-              "pageInfo { hasNextPage endCursor } nodes { ... on Issue { url } ... on PullRequest { url } } } }")
+REPOS_QUERY = ("query($login: String!, $after: String) { repositoryOwner(login: $login) { "
+               "repositories(first: 100, after: $after, isArchived: false, ownerAffiliations: OWNER) { "
+               "pageInfo { hasNextPage endCursor } nodes { nameWithOwner url pushedAt } } } }")
+ITEM = "{ number title url updatedAt author { login } repository { nameWithOwner } }"
+SEARCH_QUERY = ("query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 100, after: $after) { "
+                "pageInfo { hasNextPage endCursor } nodes { __typename ... on Issue " + ITEM +
+                " ... on PullRequest " + ITEM + " } } }")
 CONTROL = re.compile("[\x00-\x1f\x7f-\x9f‎‏‪-‮⁦-⁩]")
 
 
@@ -116,46 +115,42 @@ def gh_graphql(label, field, query, *args, after=None):
     return found
 
 
+def search_items(label, terms):
+    """Return all open issues and pull requests that match `terms`, newest update first (GitHub gives at most 1000)."""
+    q, nodes, after = f"is:open archived:false sort:updated-desc {terms}", [], None
+    while True:
+        page = gh_graphql(label, "search", SEARCH_QUERY, "-f", f"q={q}", after=after)
+        nodes += [n for n in page["nodes"] if n]
+        if not page["pageInfo"]["hasNextPage"]:
+            return nodes
+        after = page["pageInfo"]["endCursor"]
+
+
 def fetch_mine(owners):
     """Return the URLs of open items where the logged-in user is assigned or mentioned."""
-    mine = {}
-    for kind, term in (("assigned", "assignee:@me"), ("mentioned", "mentions:@me")):
-        q = " ".join(["is:open", "archived:false", term, *(f"user:{o}" for o in owners)])
-        mine[kind], after = [], None
-        while True:
-            page = gh_graphql(kind, "search", MINE_QUERY, "-f", f"q={q}", after=after)
-            mine[kind] += [n["url"] for n in page["nodes"] if n]
-            if not page["pageInfo"]["hasNextPage"]:
-                break
-            after = page["pageInfo"]["endCursor"]
-    return mine
+    where = " ".join(f"user:{o}" for o in owners)
+    return {kind: [n["url"] for n in search_items(kind, f"{term} {where}")]
+            for kind, term in (("assigned", "assignee:@me"), ("mentioned", "mentions:@me"))}
 
 
 def fetch_owner(login):
-    """Return all non-archived repos owned by `login`; retry with smaller pages on failure."""
-    for n in (30, 10):
-        try:
-            repos, after = [], None
-            while True:
-                page = gh_graphql(login, "repositoryOwner", QUERY, "-f", f"login={login}", "-F", f"n={n}",
-                                  after=after)["repositories"]
-                repos += [normal(r) for r in page["nodes"] if r["nameWithOwner"].lower().startswith(login.lower() + "/")]
-                if not page["pageInfo"]["hasNextPage"]:
-                    return repos
-                after = page["pageInfo"]["endCursor"]
-        except FetchError:
-            if n == 10:
-                raise
-
-
-def normal(r):
-    """Flatten one GraphQL repository node into the shape the app uses."""
-    def part(c):
-        return {"total": c["totalCount"], "items": [
-            {"number": i["number"], "title": i["title"], "url": i["url"], "updated": i["updatedAt"],
-             "author": (i["author"] or {}).get("login", "ghost")} for i in c["nodes"]]}
-    return {"name": r["nameWithOwner"], "url": r["url"], "pushed": r["pushedAt"],
-            "prs": part(r["pullRequests"]), "issues": part(r["issues"])}
+    """Return all non-archived repos owned by `login`, each with its open pull requests and issues."""
+    repos, after = {}, None
+    while True:
+        page = gh_graphql(login, "repositoryOwner", REPOS_QUERY, "-f", f"login={login}", after=after)["repositories"]
+        for r in page["nodes"]:
+            repos[r["nameWithOwner"]] = {"name": r["nameWithOwner"], "url": r["url"], "pushed": r["pushedAt"],
+                                         "prs": {"total": 0, "items": []}, "issues": {"total": 0, "items": []}}
+        if not page["pageInfo"]["hasNextPage"]:
+            break
+        after = page["pageInfo"]["endCursor"]
+    for n in search_items(login, f"user:{login}"):
+        if repo := repos.get(n["repository"]["nameWithOwner"]):
+            part = repo["prs" if n["__typename"] == "PullRequest" else "issues"]
+            part["total"] += 1
+            part["items"].append({"number": n["number"], "title": n["title"], "url": n["url"],
+                                  "updated": n["updatedAt"], "author": (n["author"] or {}).get("login", "ghost")})
+    return list(repos.values())
 
 
 def all_items(repo):
@@ -567,7 +562,7 @@ class PackageScreen(Screen):
 # ---- app -----------------------------------------------------------------------------------
 
 class JustRepos(App):
-    """The application: holds config, data and seen times; fetches in a worker."""
+    """The application: holds config, data and seen times; fetches in the background."""
 
     TITLE = "just-repos"
     CSS = "#status, #head { padding: 0 1; height: 1; } #filter { margin: 0 1; } .keys { padding: 0 1; height: 1; background: $panel; }"
@@ -683,7 +678,7 @@ class JustRepos(App):
             self.notify("refused: not a github.com URL", severity="error", markup=False)
 
     def refresh_data(self):
-        """Reload the config and fetch all owners in a worker thread."""
+        """Reload the config and fetch all owners in the background."""
         if self.demo or self.fetching:
             return
         self.load_cfg()
@@ -694,24 +689,29 @@ class JustRepos(App):
         self.status = self.status.split(" · ")[0] + " · refreshing"
         self.redraw()
         owners = list(self.cfg["owners"])
-        self.run_worker(lambda: self.fetch_all(owners), thread=True, exclusive=True)
+        Thread(target=self.fetch_all, args=(owners,), daemon=True).start()
 
     def fetch_all(self, owners):
-        """Worker thread: fetch the owners in parallel, then hand the results to the UI thread."""
-        with ThreadPoolExecutor(len(owners) + 1) as pool:
-            futures = {o: pool.submit(fetch_owner, o) for o in owners}
-            mine = pool.submit(fetch_mine, owners)
+        """Fetch everything in parallel, then hand the results to the UI thread.
+
+        Runs in daemon threads, which do not hold up quitting the app.
+        """
         results = {}
-        for o, f in futures.items():
+
+        def run(name, fetch, arg):
             try:
-                results[o] = f.result()
+                results[name] = fetch(arg)
             except Exception as e:
-                results[o] = str(e) or type(e).__name__
-        try:
-            mine = mine.result()
-        except Exception as e:
-            mine = str(e) or type(e).__name__
-        self.call_from_thread(self.got_data, results, mine)
+                results[name] = str(e) or type(e).__name__
+        jobs = [Thread(target=run, args=(o, fetch_owner, o), daemon=True) for o in owners]
+        jobs.append(Thread(target=run, args=("", fetch_mine, owners), daemon=True))
+        for job in jobs:
+            job.start()
+        for job in jobs:
+            job.join()
+        mine = results.pop("")
+        if self.is_running:
+            self.call_from_thread(self.got_data, results, mine)
 
     def got_data(self, results, mine):
         """Merge fetched data; whatever failed (then it is an error text) keeps its old value."""
